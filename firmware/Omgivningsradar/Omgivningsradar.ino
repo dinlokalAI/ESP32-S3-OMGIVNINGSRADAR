@@ -305,9 +305,15 @@ class MyAdvertisedDeviceCallbacks : public NimBLEAdvertisedDeviceCallbacks {
     NimBLEAddress addr = advertisedDevice->getAddress();
     uint8_t mac[6];
     for (int i=0;i<6;++i) mac[i]=addr.getNative()[5-i];
-    Journal::observe(mac, advertisedDevice->getRSSI(), "ble");
+
     int rssi = advertisedDevice->getRSSI();
     std::string name = advertisedDevice->getName();
+
+    const char *kind = "ble";
+    const std::string rid = advertisedDevice->getServiceData(NimBLEUUID((uint16_t)0xfffa));
+    if (rid.size() >= 27 && (uint8_t)rid[0] == 0x0d) kind = "drone_hint";
+    else if (name == "AXJANUSBWCDEVICE") kind = "camera_hint";
+    Journal::observe(mac, rssi, kind);
 
     bool is_apple = false, is_tesla = false;
 

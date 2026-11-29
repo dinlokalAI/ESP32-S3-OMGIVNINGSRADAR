@@ -71,6 +71,29 @@ void begin(WebServer &server) {
   });
   static const char *headers[]={"X-Radar-Clock"};
   server.collectHeaders(headers,1);
+  server.on("/api/traces", HTTP_GET, [&server]() {
+    if (!mounted || !queue) {server.send(503); return;}
+    drain();
+    if (logFile) logFile.flush();
+    File f = LittleFS.open(path, FILE_READ);
+    if (!f) {server.send(503); return;}
+    const size_t window = 48 * 1024;
+    if (f.size() > window) {
+      f.seek(f.size() - window);
+      while (f.available() && f.read() != '\n') {}
+    }
+    server.sendHeader("X-Lost", String(lost.load()));
+    server.sendHeader("X-Recording", writable ? "on" : "stopped");
+    server.sendHeader("Cache-Control","no-store");
+    server.setContentLength(f.size() - f.position());
+    server.send(200,"application/x-ndjson","");
+    uint8_t buf[512];
+    auto client = server.client();
+    while (f.available() && client.connected()) {
+      const size_t count = f.read(buf,sizeof(buf));
+      if (!count || client.write(buf,count) != count) break;
+    }
+  });
   server.on("/api/observations", HTTP_GET, [&server]() {
     if (!mounted || !queue) {server.send(503);return;}
     drain();

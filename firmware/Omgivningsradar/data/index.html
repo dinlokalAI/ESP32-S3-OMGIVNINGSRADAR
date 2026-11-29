@@ -1,12 +1,12 @@
 <!doctype html><html lang="sv"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="theme-color" content="#113c37"><title>WifiEngine · Radiologg</title>
 <style>
 *{box-sizing:border-box}body{margin:0;background:#f2f4ee;color:#182d29;font:16px system-ui}main{max-width:42rem;margin:auto;padding:18px}header{background:#113c37;color:white;padding:24px;border-radius:16px}h1{margin:4px 0;font-size:2rem}section,details{background:white;border:1px solid #d3ddd6;border-radius:12px;padding:14px;margin:12px 0}input,button{font:inherit;padding:10px;border-radius:7px;border:1px solid #8caaa2;max-width:100%}input[type=search]{width:100%}button{background:#14594d;color:white;cursor:pointer}label{display:inline-block;margin:5px 5px 5px 0}input[type=datetime-local]{display:block;width:100%}summary{cursor:pointer;padding:6px 0}small{display:block;color:#455c54;margin:4px 0}header small{color:#c4ded2}pre{white-space:pre-wrap;background:white;padding:10px;font:14px/1.5 monospace}dialog{width:min(95%,28rem);max-height:90vh;border:0;border-radius:12px}li{padding:4px}#status{font-weight:600}@media print{main,dialog button,dialog h2{display:none}dialog[open]{position:static;display:block;margin:0;padding:0;width:100%;max-height:none;overflow:visible}dialog::backdrop{background:none}pre{padding:0;font:10pt/1.35 monospace}@page{margin:2mm}}
-</style><main><header><small>WIFIENGINE</small><h1>Radiologg</h1>Observationer per adress</header><p id="status" role="status"></p><button id="reload">Uppdatera</button> <button id="demo">Visa exempel</button>
+nav{margin:14px 0}nav [aria-pressed=false]{background:white;color:#14594d}article{background:white;border-radius:14px;padding:14px}#chart{width:100%;background:#f3f7f5}select{max-width:100%;padding:8px}#key{font-size:.9rem;white-space:pre-line}</style><main><header><small>WIFIENGINE</small><h1>Radiologg</h1>Observationer per adress</header><nav aria-label="Vy"><button id="journalTab" aria-pressed="true">Radiologg</button> <button id="traceTab" aria-pressed="false">Livespår</button></nav><article id="traces" hidden><h2>Livespår</h2><p id="signalStatus" role="status"></p><button id="liveMode">ESP32 live</button> <button id="sampleMode">Demo</button><p><label>Spår <select id="track"></select></label></p><svg id="chart" role="img" aria-label="Signalstyrka per observation under senaste minuten" viewBox="0 0 350 180"></svg><p id="key"></p><small>Vågrätt: senaste 60 s. Lodrätt: signalstyrka i dBm. Linjer binder ihop prov från samma adress.</small></article><div id="journalPane"><p id="status" role="status"></p><button id="reload">Uppdatera</button> <button id="demo">Visa exempel</button>
 <section><label>Från<input type="datetime-local" id="start"></label><label>Till och med minut<input type="datetime-local" id="end"></label><p id="filters"></p><input type="search" id="search" aria-label="Sök MAC-adress" placeholder="Sök hela eller del av MAC-adress"></section>
-<button id="receipt">Förhandsgranska urval</button><div id="list"></div></main><dialog id="paper"><h2>Kvitto</h2><pre id="preview"></pre><button onclick="window.print()">Skriv ut</button> <button onclick="paper.close()">Stäng</button></dialog>
+<button id="receipt">Förhandsgranska urval</button><div id="list"></div></div></main><dialog id="paper"><h2>Kvitto</h2><pre id="preview"></pre><button onclick="window.print()">Skriv ut</button> <button onclick="paper.close()">Stäng</button></dialog>
 <script>
 const el=id=>document.getElementById(id);
-const names={ble:'BLE-annons',probe:'Probe [R]',beacon:'Beacon [B]',assoc_req:'Assoc. begärd',assoc_ok:'Assoc. godkänd',data:'Wi-Fi-trafik'};
+const names={ble:'BLE-annons',drone_hint:'Drönarkandidat',camera_hint:'Bodycam-kandidat',probe:'Probe [R]',beacon:'Beacon [B]',assoc_req:'Assoc. begärd',assoc_ok:'Assoc. godkänd',data:'Wi-Fi-trafik'};
 let followEnd=true;
 el('end').addEventListener('input',()=>{followEnd=false});
 let rows=[],source='',generation=0,filtered=[];
@@ -29,4 +29,64 @@ if(r.headers.get('X-Recording')==='stopped') health+=' · Lagringen stoppad';
 if(!data.every(e=>Object.hasOwn(names,e.type)&&/^([0-9a-f]{2}:){5}[0-9a-f]{2}$/i.test(e.mac)&&Number.isFinite(e.rssi)&&Number.isSafeInteger(e.t)&&e.t>0))throw Error();
 if(request!==generation)return;if(followEnd)el('end').value=local(Date.now());source=example?'EXEMPELDATA':'Chipets logg';rows=data.map(e=>({...e,mac:e.mac.toUpperCase()})).sort((a,b)=>b.t-a.t);el('status').textContent=source+' · '+rows.length+' observationer'+health;}catch{if(request!==generation)return;rows=[];source='';el('status').textContent='Chipets händelselogg kunde inte läsas. Anslut till dess nät eller välj exempel.'}render()}
 el('receipt').onclick=()=>printRows(filtered);el('demo').onclick=()=>load(true);el('reload').onclick=()=>load(false);document.querySelector('section').oninput=render;load(false);
+
+const signalNames={drone_hint:'Drönarkandidat',camera_hint:'Bodycam-kandidat',ble:'Övrig BLE'};
+const palette=['#096c53','#a34318','#284ba0','#803292','#546700','#793848'];
+let traceVersion=0,timer,points=[],isDemo=false;
+function draw(end){
+ const recent=points.filter(e=>e.t>end-60000 && e.t<=end && signalNames[e.type]);
+ const groups=new Map();
+ for(const e of recent){
+   if(!groups.has(e.mac)) groups.set(e.mac,[]);
+   groups.get(e.mac).push(e);
+ }
+ const ordered=[...groups].sort((a,b)=>Number(b[1].some(e=>e.type!=='ble'))-Number(a[1].some(e=>e.type!=='ble')) || b[1].at(-1).t-a[1].at(-1).t);
+ const select=el('track'),previous=select.value;
+ select.replaceChildren(new Option('Översikt · upp till sex spår',''));
+ for(const [mac,events] of ordered) select.add(new Option(signalNames[events.find(e=>e.type!=='ble')?.type||'ble']+' · '+mac,mac));
+ if(groups.has(previous))select.value=previous;
+ const visible=select.value?ordered.filter(([mac])=>mac===select.value):ordered.slice(0,6);
+ const svg=el('chart');svg.replaceChildren();
+ function mark(tag,attrs,label){const n=document.createElementNS('http://www.w3.org/2000/svg',tag);for(const [k,v] of Object.entries(attrs))n.setAttribute(k,v);if(label)n.textContent=label;svg.append(n)}
+ const y=r=>10+(0-Math.max(-110,Math.min(0,r)))*1.32;
+ for(const r of [-20,-50,-80,-100]){mark('line',{x1:38,x2:343,y1:y(r),y2:y(r),stroke:'#cddbd3'});mark('text',{x:4,y:y(r)+4,'font-size':11},String(r))}
+ mark('text',{x:38,y:173,'font-size':11},'−60 s');mark('text',{x:319,y:173,'font-size':11},'Nu');
+ const labels=[];
+ visible.forEach(([mac,events],i)=>{
+   const color=palette[i];let last;
+   for(const e of events){const x=343-(end-e.t)*305/60000;
+     if(last && e.t-last.t<=10000)mark('line',{x1:last.x,y1:last.y,x2:x,y2:y(e.rssi),stroke:color});
+     mark('circle',{cx:x,cy:y(e.rssi),r:2.8,fill:color});
+     last={x,y:y(e.rssi),t:e.t};
+   }
+   const e=events.at(-1);labels.push(signalNames[events.find(v=>v.type!=='ble')?.type||'ble']+' · '+mac+' · '+stamp(e.t)+' · '+e.rssi+' dBm');
+ });
+ const key=el('key');key.replaceChildren();
+ labels.forEach((s,i)=>{const line=document.createElement('div');line.style.color=palette[i];line.textContent=s;key.append(line)});
+ if(!labels.length)key.textContent='Inga färska BLE-observationer i fönstret.';
+}
+async function startTraces(demo){
+ const version=++traceVersion;clearTimeout(timer);points=[];isDemo=demo;draw(Date.now());
+ let synced=false;
+ async function tick(){
+   try{
+     const now=Date.now();
+     if(demo){
+       for(let i=0;i<3;i++)points.push({t:now,type:['drone_hint','camera_hint','ble'][i],mac:'02:00:00:00:00:0'+i,rssi:Math.round(-48-i*11+6*Math.sin(now/6000+i))});
+       points=points.filter(e=>e.t>=now-60000);
+       el('signalStatus').textContent='DEMO · simulerade signaler';
+     }else{
+       if(!synced){const c=await fetch('/api/clock',{method:'POST',headers:{'X-Radar-Clock':'1'},body:String(now)});if(!c.ok)throw Error();synced=true}
+       const r=await fetch('/api/traces',{cache:'no-store'});if(!r.ok)throw Error();
+       const body=await r.text();if(version!==traceVersion)return;
+       points=body.split('\n').flatMap(line=>{try{const e=JSON.parse(line);return typeof e.mac==='string'&&Number.isFinite(e.rssi)&&Number.isFinite(e.t)?[e]:[]}catch{return []}}).sort((a,b)=>a.t-b.t);
+       el('signalStatus').textContent='ESP32 · uppdaterad '+stamp(Date.now())+' · senaste 48 KiB · tappade '+(r.headers.get('X-Lost')||0)+(r.headers.get('X-Recording')==='stopped'?' · lagringen stoppad':'');
+     }
+   }catch{if(version!==traceVersion)return;el('signalStatus').textContent='Ingen kontakt med ESP32 · prova Demo eller anslut till kortets nät.'}
+   if(version!==traceVersion)return;draw(Date.now());timer=setTimeout(tick,demo?1500:3000);
+ }
+ tick();
+}
+function tab(traces){el('traces').hidden=!traces;el('journalPane').hidden=traces;el('traceTab').setAttribute('aria-pressed',String(traces));el('journalTab').setAttribute('aria-pressed',String(!traces));++traceVersion;clearTimeout(timer);if(traces)startTraces(location.protocol==='file:')}
+el('traceTab').onclick=()=>tab(true);el('journalTab').onclick=()=>tab(false);el('track').onchange=()=>draw(Date.now());el('sampleMode').onclick=()=>startTraces(true);el('liveMode').onclick=()=>startTraces(false);
 </script></html>
