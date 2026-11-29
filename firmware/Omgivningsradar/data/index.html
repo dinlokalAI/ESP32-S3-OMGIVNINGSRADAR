@@ -7,6 +7,8 @@
 <script>
 const el=id=>document.getElementById(id);
 const names={ble:'BLE-annons',probe:'Probe [R]',beacon:'Beacon [B]',assoc_req:'Assoc. begärd',assoc_ok:'Assoc. godkänd',data:'Wi-Fi-trafik'};
+let followEnd=true;
+el('end').addEventListener('input',()=>{followEnd=false});
 let rows=[],source='',generation=0,filtered=[];
 const stamp=t=>new Date(t).toLocaleString('sv-SE',{hour12:false});
 function local(t){const d=new Date(t);return new Date(t-d.getTimezoneOffset()*60000).toISOString().slice(0,16)}
@@ -17,8 +19,14 @@ function render(){const allowed=new Set([...document.querySelectorAll(':checked'
 const list=el('list');list.replaceChildren();for(const e of rows){if(e.t<from||e.t>=until||!allowed.has(e.type)||!e.mac.replace(/:/g,'').includes(q))continue;if(!groups.has(e.mac))groups.set(e.mac,[]);groups.get(e.mac).push(e)}
 filtered=[...groups];if(!Number.isFinite(from+until)||from>=until){filtered=[];list.textContent='Kontrollera periodens start och slut.'}else if(!filtered.length)list.textContent='Inga händelser i urvalet.';el('receipt').disabled=!filtered.length;
 for(const [mac,events] of filtered){const card=document.createElement('details'),title=document.createElement('summary'),meta=document.createElement('small');title.append(mac);meta.textContent=stamp(events[0].t)+' · '+names[events[0].type]+' · '+events.length+' obs.';title.append(meta);card.append(title);const btn=document.createElement('button');btn.textContent='Kvitto för adressen';btn.onclick=()=>printRows([[mac,events]]);card.append(btn);const ol=document.createElement('ol');for(const e of events){const li=document.createElement('li');li.textContent=stamp(e.t)+' · '+names[e.type]+' · '+e.rssi+' dBm';ol.append(li)}card.append(ol);list.append(card)}}
-async function load(example){const request=++generation;let data;try{if(example){const now=Date.now();data=[0,1,2,3].map((n)=>({mac:n===2?'02:00:00:00:00:B2':'02:00:00:00:00:A1',type:['probe','assoc_ok','ble','probe'][n],t:now-n*13000,rssi:-48-n}));}else{const r=await fetch('/api/observations',{cache:'no-store'});if(!r.ok)throw Error();data=(await r.text()).split(/\r?\n/).filter(Boolean).map(s=>JSON.parse(s))}
+async function load(example){const request=++generation;let data, health="";try{if(example){const now=Date.now();data=[0,1,2,3].map((n)=>({mac:n===2?'02:00:00:00:00:B2':'02:00:00:00:00:A1',type:['probe','assoc_ok','ble','probe'][n],t:now-n*13000,rssi:-48-n}));}else{
+const clock=await fetch('/api/clock',{method:'POST',headers:{'X-Radar-Clock':'1'},body:String(Date.now())});
+if(!clock.ok) throw Error();
+const r=await fetch('/api/observations',{cache:'no-store'});if(!r.ok)throw Error();data=(await r.text()).split(/\r?\n/).filter(s=>s.trim()).flatMap(line=>{try{return [JSON.parse(line)]}catch{health+=' · Ofullständig loggrad';return []}});
+health+=' · Tappade sedan start: '+(r.headers.get('X-Lost')||'0');
+if(r.headers.get('X-Recording')==='stopped') health+=' · Lagringen stoppad';
+}
 if(!data.every(e=>Object.hasOwn(names,e.type)&&/^([0-9a-f]{2}:){5}[0-9a-f]{2}$/i.test(e.mac)&&Number.isFinite(e.rssi)&&Number.isSafeInteger(e.t)&&e.t>0))throw Error();
-if(request!==generation)return;source=example?'EXEMPELDATA':'Chipets logg';rows=data.map(e=>({...e,mac:e.mac.toUpperCase()})).sort((a,b)=>b.t-a.t);el('status').textContent=source+' · '+rows.length+' observationer';}catch{if(request!==generation)return;rows=[];source='';el('status').textContent='Chipets händelselogg kunde inte läsas. Anslut till dess nät eller välj exempel.'}render()}
+if(request!==generation)return;if(followEnd)el('end').value=local(Date.now());source=example?'EXEMPELDATA':'Chipets logg';rows=data.map(e=>({...e,mac:e.mac.toUpperCase()})).sort((a,b)=>b.t-a.t);el('status').textContent=source+' · '+rows.length+' observationer'+health;}catch{if(request!==generation)return;rows=[];source='';el('status').textContent='Chipets händelselogg kunde inte läsas. Anslut till dess nät eller välj exempel.'}render()}
 el('receipt').onclick=()=>printRows(filtered);el('demo').onclick=()=>load(true);el('reload').onclick=()=>load(false);document.querySelector('section').oninput=render;load(false);
 </script></html>

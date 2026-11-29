@@ -12,7 +12,7 @@
 #include <WebServer.h>
 #include <ArduinoJson.h>
 #include <NimBLEDevice.h>
-#include <SPIFFS.h>
+#include "Journal.h"
 #include <SD.h>
 #include <SPI.h>
 #include <map>
@@ -53,7 +53,7 @@ struct NetworkInfo {
   int client_count;
 };
 
-struct BLEDevice {
+struct SeenBLE {
   uint8_t mac[6];
   char name[50];
   int rssi;
@@ -63,7 +63,7 @@ struct BLEDevice {
 };
 
 NetworkInfo networks[MAX_NETWORKS];
-BLEDevice ble_devices[MAX_BLE_DEVICES];
+SeenBLE ble_devices[MAX_BLE_DEVICES];
 int network_count = 0;
 int ble_device_count = 0;
 
@@ -158,10 +158,24 @@ void wifi_sniffer_packet_handler(void *buff, wifi_promiscuous_pkt_type_t type) {
   wifi_pkt_rx_ctrl_t ctrl = pkt->rx_ctrl;
   uint8_t *frame = pkt->payload;
 
+  if (type != WIFI_PKT_MGMT && type != WIFI_PKT_DATA) return;
   if (ctrl.sig_len < 24) return;
 
   uint8_t frame_type = (frame[0] & 0x0C) >> 2;
   uint8_t frame_subtype = (frame[0] & 0xF0) >> 4;
+
+  if (frame_type == 2) Journal::observe(frame+10, ctrl.rssi, "data");
+  if (frame_type == 0) {
+    switch (frame_subtype) {
+      case 8: Journal::observe(frame+10, ctrl.rssi, "beacon"); break;
+      case 4: Journal::observe(frame+10, ctrl.rssi, "probe"); break;
+      case 0: case 2: Journal::observe(frame+10, ctrl.rssi, "assoc_req"); break;
+      case 1: case 3:
+        if (ctrl.sig_len >= 34 && frame[26]==0 && frame[27]==0)
+          Journal::observe(frame+4, ctrl.rssi, "assoc_ok");
+        break;
+    }
+  }
 
   // ============ BEACON FRAMES (Type 0, Subtype 8) ============
   if (frame_type == 0 && frame_subtype == 8) {
@@ -174,6 +188,7 @@ void wifi_sniffer_packet_handler(void *buff, wifi_promiscuous_pkt_type_t type) {
     while (ie_offset < ctrl.sig_len - 2) {
       uint8_t ie_type = frame[ie_offset];
       uint8_t ie_len = frame[ie_offset + 1];
+      if (ie_offset + 2 + ie_len > ctrl.sig_len - 4) break;
 
       // IE Type 0 = SSID
       if (ie_type == 0) {
@@ -242,6 +257,7 @@ void wifi_sniffer_packet_handler(void *buff, wifi_promiscuous_pkt_type_t type) {
     while (ie_offset < ctrl.sig_len - 2) {
       uint8_t ie_type = frame[ie_offset];
       uint8_t ie_len = frame[ie_offset + 1];
+      if (ie_offset + 2 + ie_len > ctrl.sig_len - 4) break;
 
       if (ie_type == 0) {
         if (ie_len > 0 && ie_len <= 32) {
@@ -287,7 +303,9 @@ void wifi_sniffer_packet_handler(void *buff, wifi_promiscuous_pkt_type_t type) {
 class MyAdvertisedDeviceCallbacks : public NimBLEAdvertisedDeviceCallbacks {
   void onResult(NimBLEAdvertisedDevice *advertisedDevice) {
     NimBLEAddress addr = advertisedDevice->getAddress();
-    uint8_t *mac = (uint8_t *)addr.getNative();
+    uint8_t mac[6];
+    for (int i=0;i<6;++i) mac[i]=addr.getNative()[5-i];
+    Journal::observe(mac, advertisedDevice->getRSSI(), "ble");
     int rssi = advertisedDevice->getRSSI();
     std::string name = advertisedDevice->getName();
 
@@ -492,7 +510,13 @@ void setup() {
   Serial.println("✅ WiFi AP: " + String(AP_SSID));
 
   // Web Server
-  server.on("/", handleRoot);
+  Journal::begin(server);
+  server.on("/legacy", handleRoot);
+  server.on("/", []() {
+    File page = LittleFS.open("/index.html", FILE_READ);
+    if (!page) { server.send(503,"text/plain","Ladda upp data/index.html till LittleFS."); return; }
+    server.streamFile(page,"text/html; charset=utf-8");
+  });
   server.on("/api/networks", handleAPINetworks);
   server.begin();
   Serial.println("✅ Web Server: http://192.168.4.1");
@@ -505,7 +529,8 @@ void setup() {
   // BLE Scanner
   NimBLEDevice::init("");
   NimBLEScan *pScan = NimBLEDevice::getScan();
-  pScan->setAdvertisedDeviceCallbacks(new MyAdvertisedDeviceCallbacks(), false);
+  pScan->setAdvertisedDeviceCallbacks(new MyAdvertisedDeviceCallbacks(), true);
+  pScan->setMaxResults(0);
   pScan->setActiveScan(false);
   pScan->setInterval(100);
   pScan->setWindow(99);
@@ -523,10 +548,11 @@ void setup() {
 
 // ============ LOOP ============
 void loop() {
+  Journal::drain();
   server.handleClient();
 
   // WiFi channel hopping
-  if (millis() - last_channel_switch > 300) {
+  if (WiFi.softAPgetStationNum() == 0 && millis() - last_channel_switch > 300) {
     current_channel++;
     if (current_channel > 13) current_channel = 1;
 
@@ -540,7 +566,7 @@ void loop() {
   // BLE Scanning
   if (millis() - last_ble_scan > 10000) {
     NimBLEScan *pScan = NimBLEDevice::getScan();
-    pScan->start(3, false);
+    pScan->start(3, nullptr, false);
     last_ble_scan = millis();
   }
 
